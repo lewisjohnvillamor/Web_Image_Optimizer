@@ -466,7 +466,14 @@ large batches at lower cost.
 
 ## Using the command line
 
-Same engine, same presets, scriptable — for build pipelines and CI.
+Same engine, same presets, scriptable — for build pipelines and CI. The CLI
+imports no GUI code at all, so it runs on a headless server or in a container
+with nothing but Python and Pillow.
+
+```bash
+pip install -e .          # puts `image-optimizer` on your PATH
+image-optimizer --version
+```
 
 ```bash
 # The common case
@@ -526,6 +533,55 @@ Optimised 5 image(s) in 5.8s
 ```
 
 The exit code is non-zero if any file failed, so it works as a CI gate.
+
+### Automating it locally
+
+**Commit the settings, not the flags.** `image-optimizer --init-config` writes a
+starter `image-optimizer.toml`; the command then finds it by walking up from
+wherever you run it, the way a linter does:
+
+```toml
+output_format = "auto"
+target = "balanced"
+widths = [1600, 1200, 800, 400]
+exclude = ["icons/*", "*.gif"]
+skip_existing = true
+base_url = "/assets/img"
+```
+
+```bash
+image-optimizer ./src/images ./dist/images     # everything above is applied
+```
+
+Everyone on the team, and CI, then get identical output from one short command.
+Precedence runs defaults, then your saved settings, then the project file, then
+command-line flags — so a flag still wins when you need to override once.
+`--config PATH` points at a specific file, `--no-config` ignores any, and
+`--list-settings` prints every accepted key. A typo in the file is an error
+rather than a setting that silently never applies. A `[tool.image-optimizer]`
+table in `pyproject.toml` works too, and `.image-optimizer.json` needs no TOML
+support on older Pythons.
+
+**Watch while you work.** `--watch` re-optimises sources as they change,
+re-encoding only the files whose size or mtime moved:
+
+```bash
+image-optimizer ./src/images ./dist/images --watch      # polls every 2s
+image-optimizer ./src/images ./dist/images --watch 0.5  # or set the interval
+```
+
+It polls rather than using an OS watcher, so there is no extra dependency and
+an idle loop costs one `stat()` per file.
+
+**In a Makefile, a git hook, or CI:**
+
+```make
+images:
+	image-optimizer src/images dist/images --skip-existing --quiet
+
+images-audit:
+	image-optimizer src/images /tmp/check --dry-run --json audit.json --quiet
+```
 
 <details>
 <summary><strong>All options</strong></summary>
@@ -687,7 +743,7 @@ project-card cover from [`docs/cover.html`](docs/cover.html) (2:1, laid out
 centred so a card that centre-crops it still shows every word). Each file's
 header comment has the render and optimise commands.
 
-208 tests cover the perceptual metric, the content classifier, the encoder
+231 tests cover the perceptual metric, the content classifier, the encoder
 (EXIF orientation, alpha handling, the never-larger guarantee), batch execution
 and cancellation, the reports and markup, presets, the CLI, the AI layer
 against a fake client, the SVG tracer's gate (what is refused, what is
@@ -708,6 +764,7 @@ image_optimizer/
     preview.py    side-by-side raster/SVG panes, diff view, keep/discard/re-trace
     config.py     presets and persisted preferences
     cli.py        command line
+    projectconfig.py  project-local config discovery and scaffolding
 image_optimizer_gui.py    desktop app - a thin layer over the package
 ```
 
