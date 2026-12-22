@@ -61,8 +61,9 @@ setting was simply the wrong tool for that image.
    See [Lossless preprocessing](#lossless-preprocessing) below.
 3. **Encode it several ways** — AVIF and WebP, lossy and (for flat art) lossless,
    with chroma subsampling decided by measurement rather than a rule of thumb.
-4. **Score each result** against the original with SSIM, and **binary-search the
-   quality scale** for the cheapest setting that still clears your visual target.
+4. **Score each result** against the original with SSIM — at the image's own
+   resolution — and **binary-search the quality scale** for the cheapest
+   setting that still clears your visual target.
 5. **Keep the smallest file** that passed. If nothing beat the original, the
    original is copied through untouched.
 
@@ -228,18 +229,35 @@ How close the result must stay to the original, measured as SSIM:
 
 | Target | Keeps | Good for |
 |---|---|---|
-| **Maximum** | ≥ 0.995 | Photography portfolios, print-adjacent work |
-| **High** | ≥ 0.990 | Hero images, product shots |
-| **Balanced** | ≥ 0.980 | Most website imagery — the default |
-| **Smallest** | ≥ 0.965 | Thumbnails, listing grids, background images |
+| **Maximum** | ≥ 0.990 | Photography portfolios, print-adjacent work |
+| **High** | ≥ 0.980 | Hero images, product shots |
+| **Balanced** | ≥ 0.965 | Most website imagery — the default |
+| **Smallest** | ≥ 0.945 | Thumbnails, listing grids, background images |
 
 Lower targets mean smaller files. The SSIM the tool actually achieved is
 recorded per image in the Results tab and both reports, so you can check.
+
+These numbers are lower than they were before v2.1, and the images they
+produce are **better**, not worse. Scores used to be measured against a copy
+shrunk to 720px, which averages away exactly the high-frequency error a lossy
+codec introduces: on the sample set that read up to **+0.32 SSIM high**, so a
+photograph reported at 0.98 was really at 0.86. Measurement now runs at native
+resolution, and the ladder was recalibrated against it — the old top two rungs
+were unreachable at *any* quality once measured honestly. Detailed
+photographs therefore come out larger at the same target name than they used
+to, because they are now actually hitting it.
 
 ### Analyse each image and adapt
 
 Leave this on. It is what sends screenshots down the lossless path and lets busy
 photos compress harder. Turning it off applies your mode and quality uniformly.
+
+The classifier needs two signals to agree before it calls something drawn
+rather than photographed. A narrow palette alone used to be enough, which
+mislabelled muted photographs — fog, snow, night, sepia, underwater — as flat
+graphics and handed them a *lossless* recommendation, the worst possible
+encode for a photograph. Drawn content always carries large flat regions too,
+so the colour test now requires that corroboration.
 
 ### Encoder effort (0–6)
 
@@ -712,6 +730,16 @@ by hand.
   target, so the tool falls back to the content analyser's recommendation rather
   than burning bytes chasing a score it cannot hit. It also runs on luma only,
   which is why colour decisions are measured separately rather than folded in.
+* SSIM alone is **not** a sufficient guard for small text. A UI screenshot
+  clears a 0.98 native target at WebP quality 22, where glyphs are visibly
+  mushy. That is why the content analyser still sets a quality floor per image
+  class: the measurement decides how far *above* the floor to go, never whether
+  to go below it.
+* Above 2 megapixels the score is **estimated** rather than computed in full,
+  from native-resolution tiles on a jittered grid. Measured against exact
+  native SSIM it tracks to a mean absolute error of 0.0016 (worst case 0.0060)
+  — about twenty times closer than the downscaled comparison it replaced, and
+  on a 24MP source it takes 0.16 s instead of 4.5 s.
 * Denoising before encoding was tried and **rejected**. Measured properly — as
   size at matched SSIM against the original — it lost to simply lowering
   quality at every target, and capped reachable SSIM at 0.82–0.92. Gating it on

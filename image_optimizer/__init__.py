@@ -10,7 +10,7 @@ from .engine import (MODE_FIXED, MODE_LOSSLESS, MODE_SMART, FileResult,
                      OptimizeSettings, Variant, optimize_file)
 from .quality import QUALITY_TARGETS, ssim
 
-__version__ = '2.0.0'
+__version__ = '2.1.0'
 __all__ = [
     'ImageStats', 'Recommendation', 'analyze', 'recommend',
     'BatchProgress', 'BatchSummary', 'discover', 'run_batch',

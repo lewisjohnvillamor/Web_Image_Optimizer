@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-image-optimizer"
-version = "2.0.0"
+version = "2.1.0"
 description = "Content-aware image optimisation for the web: per-image perceptual quality, modern formats, responsive variants and AI alt text."
 readme = "README.md"
 requires-python = ">=3.9"
