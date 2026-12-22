@@ -25,6 +25,9 @@ DETAIL_MAX_DIM = 768
 # otherwise flat is text rather than artwork. Screenshots measure ~0.026-0.04
 # here; logos, illustrations and photos stay under 0.010.
 TEXT_EDGE_THRESHOLD = 0.018
+# Minimum share of flat neighbouring pixels before a narrow palette is taken
+# as evidence of drawn content rather than a muted photograph.
+FLAT_SUPPORT = 0.35
 
 PHOTO = 'photo'
 ILLUSTRATION = 'illustration'
@@ -168,7 +171,18 @@ def analyze(img: Image.Image) -> ImageStats:
 def _classify(unique_colors: int, flat_ratio: float, edge_density: float,
               high_frequency: float, saturation: float, grayscale: bool) -> str:
     # Large flat regions + hard edges = something drawn, not photographed.
-    drawn = flat_ratio > 0.55 or unique_colors < 900
+    #
+    # Colour variety alone is not enough to call something drawn. A photograph
+    # with a narrow palette - fog, snow, night, sepia, underwater - lands well
+    # under 900 quantised colours while its pixels are still all slightly
+    # different from their neighbours, and the old `or` let that one signal
+    # override the flat-region evidence that contradicted it. The result was a
+    # photograph classified as a flat graphic and handed a *lossless*
+    # recommendation. Drawn content always carries flat regions too, so the
+    # colour test now needs that corroboration: measured separation is wide
+    # (every real screenshot and logo sits at flat_ratio >= 0.64, a
+    # narrow-palette photograph at 0.15), so the gate is nowhere near either.
+    drawn = flat_ratio > 0.55 or (unique_colors < 900 and flat_ratio > FLAT_SUPPORT)
 
     if drawn and edge_density > TEXT_EDGE_THRESHOLD:
         # Lots of tiny hard edges on flat ground: UI text.

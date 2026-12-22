@@ -1,3 +1,5 @@
+![Web Image Optimizer - measures every image, then ships the smallest file that still looks right. 92% smaller: 2.0 MiB down to 160.8 KiB on the demo set.](docs/images/banner.png)
+
 # Web Image Optimizer
 
 **Author:** Lewis John Villamor
@@ -55,15 +57,48 @@ setting was simply the wrong tool for that image.
 1. **Analyse the pixels** — photo, illustration, flat graphic, or screenshot with
    text? Measured from edge density, colour spread and how much of the frame is
    flat.
-2. **Encode it several ways** — AVIF and WebP, lossy and (for flat art) lossless.
-3. **Score each result** against the original with SSIM, and **binary-search the
-   quality scale** for the cheapest setting that still clears your visual target.
-4. **Keep the smallest file** that passed. If nothing beat the original, the
+2. **Strip what carries no information** — losslessly, before any encoding.
+   See [Lossless preprocessing](#lossless-preprocessing) below.
+3. **Encode it several ways** — AVIF and WebP, lossy and (for flat art) lossless,
+   with chroma subsampling decided by measurement rather than a rule of thumb.
+4. **Score each result** against the original with SSIM — at the image's own
+   resolution — and **binary-search the quality scale** for the cheapest
+   setting that still clears your visual target.
+5. **Keep the smallest file** that passed. If nothing beat the original, the
    original is copied through untouched.
 
 The cost is time: measuring is several times slower than blind conversion. The
 search runs at a cheap encoder setting and only re-encodes the winner at full
 effort, which keeps it to roughly 3× a fixed-quality run.
+
+### Lossless preprocessing
+
+Two clean-ups remove bytes that carry nothing anyone can see, so there is no
+quality trade to weigh:
+
+* **Transparent-pixel colour.** A PNG exported from a design tool keeps
+  whatever colour the artwork had before it was erased. Those pixels are
+  invisible — alpha is zero — but a lossless encoder still has to encode them,
+  and noise there is expensive. Flattening that field measured **522 KB → 4.3 KB
+  on lossless WebP (−99%)** for a logo exported that way, and **−75%** through
+  the full pipeline.
+* **Redundant colour channels.** A greyscale image stored as RGB pays for two
+  channels carrying nothing: **−26%** on PNG output. WebP handles this
+  internally, so it is applied where it was measured to pay.
+
+### Colour is measured separately from detail
+
+SSIM runs on the luma plane, so it is blind to colour damage by construction —
+across the sample set, switching to 4:2:0 chroma subsampling moved SSIM by at
+most 0.0004 while the actual colour error ranged over two orders of magnitude.
+
+So the subsampling decision is measured rather than guessed. The tool performs
+the same operation the codec would — halve the chroma planes and restore them —
+and counts the pixels that visibly shift. Photographs measure 0.00% and get the
+cheaper encode; coloured text and logos measure 1.5–2% and keep full chroma.
+That is worth **−8% to −10%** on images the previous "any sharp edge" rule
+forced to 4:4:4, and it costs about a millisecond instead of two extra
+encodes.
 
 ---
 
@@ -129,8 +164,11 @@ python image_optimizer_gui.py
 
 ![The Quality tab](docs/images/light-01-quality.png)
 
-* **Source folder** — where your images are. Subfolders are included by default
-  and the structure is preserved in the output.
+* **Source** — a folder of images, or a single image. **Folder...** and
+  **File...** pick either. Subfolders are included by default and the structure
+  is preserved in the output.
+* **Exclude** (Output tab) — comma-separated globs, relative to the source
+  folder, for anything you want left alone: `icons/*, *.gif`.
 * **Output folder** — where the optimised files go. **Use a different folder from
   your source.** The line underneath tells you how many images were found and
   what they currently weigh.
@@ -191,18 +229,35 @@ How close the result must stay to the original, measured as SSIM:
 
 | Target | Keeps | Good for |
 |---|---|---|
-| **Maximum** | ≥ 0.995 | Photography portfolios, print-adjacent work |
-| **High** | ≥ 0.990 | Hero images, product shots |
-| **Balanced** | ≥ 0.980 | Most website imagery — the default |
-| **Smallest** | ≥ 0.965 | Thumbnails, listing grids, background images |
+| **Maximum** | ≥ 0.990 | Photography portfolios, print-adjacent work |
+| **High** | ≥ 0.980 | Hero images, product shots |
+| **Balanced** | ≥ 0.965 | Most website imagery — the default |
+| **Smallest** | ≥ 0.945 | Thumbnails, listing grids, background images |
 
 Lower targets mean smaller files. The SSIM the tool actually achieved is
 recorded per image in the Results tab and both reports, so you can check.
+
+These numbers are lower than they were before v2.1, and the images they
+produce are **better**, not worse. Scores used to be measured against a copy
+shrunk to 720px, which averages away exactly the high-frequency error a lossy
+codec introduces: on the sample set that read up to **+0.32 SSIM high**, so a
+photograph reported at 0.98 was really at 0.86. Measurement now runs at native
+resolution, and the ladder was recalibrated against it — the old top two rungs
+were unreachable at *any* quality once measured honestly. Detailed
+photographs therefore come out larger at the same target name than they used
+to, because they are now actually hitting it.
 
 ### Analyse each image and adapt
 
 Leave this on. It is what sends screenshots down the lossless path and lets busy
 photos compress harder. Turning it off applies your mode and quality uniformly.
+
+The classifier needs two signals to agree before it calls something drawn
+rather than photographed. A narrow palette alone used to be enough, which
+mislabelled muted photographs — fog, snow, night, sepia, underwater — as flat
+graphics and handed them a *lossless* recommendation, the worst possible
+encode for a photograph. Drawn content always carries large flat regions too,
+so the colour test now requires that corroboration.
 
 ### Encoder effort (0–6)
 
@@ -229,6 +284,9 @@ Widths larger than the source are skipped — it never upscales.
 ### The rest
 
 * **Include subfolders** — walk the tree, preserving structure.
+* **Exclude** — globs matched against each path relative to the source folder.
+  `*` crosses folders, so `*.gif` matches at any depth, and a bare folder name
+  excludes everything under it. Excluded folders are not walked into at all.
 * **Skip images whose output is already up to date** — incremental builds. A
   second run over unchanged files costs one `stat()` per file, not a re-encode.
 * **Strip EXIF and other metadata** — smaller files. Turn it off to keep camera
@@ -426,11 +484,24 @@ large batches at lower cost.
 
 ## Using the command line
 
-Same engine, same presets, scriptable — for build pipelines and CI.
+Same engine, same presets, scriptable — for build pipelines and CI. The CLI
+imports no GUI code at all, so it runs on a headless server or in a container
+with nothing but Python and Pillow.
+
+```bash
+pip install -e .          # puts `image-optimizer` on your PATH
+image-optimizer --version
+```
 
 ```bash
 # The common case
 python -m image_optimizer ./images ./dist
+
+# Just the one image - no need to invent a folder for it
+python -m image_optimizer ./images/hero.jpg ./dist
+
+# Leave things alone: globs relative to the source folder, repeatable
+python -m image_optimizer ./images ./dist --exclude 'icons/*' --exclude '*.gif'
 
 # A responsive set plus the markup to serve it
 python -m image_optimizer ./images ./dist \
@@ -443,9 +514,28 @@ python -m image_optimizer ./images ./dist \
 # Incremental rebuild - unchanged files are skipped without re-encoding
 python -m image_optimizer ./images ./dist --skip-existing
 
-# See what would happen, change nothing
+# What would this save me? Measures everything, writes nothing
 python -m image_optimizer ./images ./dist --dry-run
 ```
+
+`--dry-run` is a full run with the writes turned off: every image is analysed,
+encoded and scored exactly as it would be, so the numbers are real rather than
+estimated — you just get them without anything touching the disk.
+
+```
+Measuring 5 image(s) with 4 worker(s)...
+  [1/5] banner.png: 931.8 KiB -> 28.4 KiB (-97.0%) avif q54 ssim 0.9951
+  [2/5] landscape.jpg: 699.4 KiB -> 74.6 KiB (-89.3%) avif q52 ssim 0.9923
+  ...
+Measured 5 image(s) in 11.4s
+  2.0 MiB -> 160.8 KiB (92.1% smaller, 1.8 MiB saved)
+  (dry run - nothing was written)
+```
+
+Point it at the images a site already ships to find out what is on the table
+before committing to anything. `--json`, `--csv` and `--html` work with it, so
+the audit can be a file you keep or a CI artifact. Use `--list` if you only
+want the filenames.
 
 Typical output with `--verbose`:
 
@@ -461,6 +551,55 @@ Optimised 5 image(s) in 5.8s
 ```
 
 The exit code is non-zero if any file failed, so it works as a CI gate.
+
+### Automating it locally
+
+**Commit the settings, not the flags.** `image-optimizer --init-config` writes a
+starter `image-optimizer.toml`; the command then finds it by walking up from
+wherever you run it, the way a linter does:
+
+```toml
+output_format = "auto"
+target = "balanced"
+widths = [1600, 1200, 800, 400]
+exclude = ["icons/*", "*.gif"]
+skip_existing = true
+base_url = "/assets/img"
+```
+
+```bash
+image-optimizer ./src/images ./dist/images     # everything above is applied
+```
+
+Everyone on the team, and CI, then get identical output from one short command.
+Precedence runs defaults, then your saved settings, then the project file, then
+command-line flags — so a flag still wins when you need to override once.
+`--config PATH` points at a specific file, `--no-config` ignores any, and
+`--list-settings` prints every accepted key. A typo in the file is an error
+rather than a setting that silently never applies. A `[tool.image-optimizer]`
+table in `pyproject.toml` works too, and `.image-optimizer.json` needs no TOML
+support on older Pythons.
+
+**Watch while you work.** `--watch` re-optimises sources as they change,
+re-encoding only the files whose size or mtime moved:
+
+```bash
+image-optimizer ./src/images ./dist/images --watch      # polls every 2s
+image-optimizer ./src/images ./dist/images --watch 0.5  # or set the interval
+```
+
+It polls rather than using an OS watcher, so there is no extra dependency and
+an idle loop costs one `stat()` per file.
+
+**In a Makefile, a git hook, or CI:**
+
+```make
+images:
+	image-optimizer src/images dist/images --skip-existing --quiet
+
+images-audit:
+	image-optimizer src/images /tmp/check --dry-run --json audit.json --quiet
+```
 
 <details>
 <summary><strong>All options</strong></summary>
@@ -482,13 +621,16 @@ The exit code is non-zero if any file failed, so it works as a CI gate.
 | `--svg-min-score 0-1` | SSIM a trace must reach to be kept (default 0.95) |
 | `--skip-existing` | Incremental builds |
 | `--no-recursive` | Do not descend into subfolders |
+| `--exclude GLOB` | Skip matching paths; repeatable |
 | `-j, --workers N` | Parallel workers |
 | `--json`, `--csv`, `--html` | Write reports to these paths |
 | `--markup [PATH]` | Write `<picture>` snippets |
 | `--base-url`, `--sizes` | Fill in the markup correctly |
 | `--alt-text` | Generate alt text with Claude |
 | `--ai-model`, `--ai-context`, `--ai-concurrency` | Tune that |
-| `--dry-run`, `-v`, `--quiet` | Run control |
+| `--dry-run` | Measure the saving, write nothing |
+| `--list` | Print the filenames that would be processed, and stop |
+| `-v`, `--quiet` | Run control |
 | `--list-presets`, `--list-formats` | Inspect and exit |
 
 </details>
@@ -586,7 +728,22 @@ by hand.
 * SSIM is a good, cheap proxy for visible difference, not a model of human
   vision. On very grainy or noisy sources no quality setting reaches a high
   target, so the tool falls back to the content analyser's recommendation rather
-  than burning bytes chasing a score it cannot hit.
+  than burning bytes chasing a score it cannot hit. It also runs on luma only,
+  which is why colour decisions are measured separately rather than folded in.
+* SSIM alone is **not** a sufficient guard for small text. A UI screenshot
+  clears a 0.98 native target at WebP quality 22, where glyphs are visibly
+  mushy. That is why the content analyser still sets a quality floor per image
+  class: the measurement decides how far *above* the floor to go, never whether
+  to go below it.
+* Above 2 megapixels the score is **estimated** rather than computed in full,
+  from native-resolution tiles on a jittered grid. Measured against exact
+  native SSIM it tracks to a mean absolute error of 0.0016 (worst case 0.0060)
+  — about twenty times closer than the downscaled comparison it replaced, and
+  on a 24MP source it takes 0.16 s instead of 4.5 s.
+* Denoising before encoding was tried and **rejected**. Measured properly — as
+  size at matched SSIM against the original — it lost to simply lowering
+  quality at every target, and capped reachable SSIM at 0.82–0.92. Gating it on
+  SSIM would have meant it never fired. Noise is kept.
 * Smart mode is several times slower than fixed-quality conversion. That is the
   cost of the file sizes above.
 * SEO filenames are *suggested*, not applied — renaming would break existing
@@ -608,7 +765,13 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-163 tests cover the perceptual metric, the content classifier, the encoder
+The images are generated, not drawn: the README banner from
+[`docs/banner.html`](docs/banner.html) (3:1, sized for a README column) and the
+project-card cover from [`docs/cover.html`](docs/cover.html) (2:1, laid out
+centred so a card that centre-crops it still shows every word). Each file's
+header comment has the render and optimise commands.
+
+231 tests cover the perceptual metric, the content classifier, the encoder
 (EXIF orientation, alpha handling, the never-larger guarantee), batch execution
 and cancellation, the reports and markup, presets, the CLI, the AI layer
 against a fake client, the SVG tracer's gate (what is refused, what is
@@ -624,10 +787,12 @@ image_optimizer/
     batch.py      discovery, parallelism, cancellation
     report.py     JSON/CSV/HTML reports and <picture> markup
     ai.py         optional Claude alt text
+    preprocess.py lossless clean-ups: transparent-pixel colour, redundant channels
     vectorize.py  optional SVG tracing for flat graphics, with a fidelity gate
     preview.py    side-by-side raster/SVG panes, diff view, keep/discard/re-trace
     config.py     presets and persisted preferences
     cli.py        command line
+    projectconfig.py  project-local config discovery and scaffolding
 image_optimizer_gui.py    desktop app - a thin layer over the package
 ```
 

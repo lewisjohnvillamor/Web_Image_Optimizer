@@ -4,9 +4,10 @@ import pytest
 from io import BytesIO
 from PIL import Image
 
-from image_optimizer.quality import (COMPARE_MAX_DIM, QUALITY_TARGETS, _box_filter,
+from image_optimizer.quality import (COMPARE_MAX_PIXELS, QUALITY_TARGETS, _box_filter,
                                      comparison_plane, decode_bytes, resolve_target,
-                                     search_quality, ssim, visual_score)
+                                     sampled_ssim, search_quality, ssim, ssim_map,
+                                     visual_score)
 
 
 def test_ssim_of_identical_planes_is_one():
@@ -54,9 +55,69 @@ def test_ssim_handles_planes_smaller_than_the_window():
     assert ssim(tiny, tiny) == pytest.approx(1.0, abs=1e-6)
 
 
-def test_comparison_plane_is_capped(photo):
+def test_comparison_plane_keeps_native_resolution(photo):
+    """Downscaling before comparing is what used to inflate every score."""
     big = photo.resize((2000, 1500))
-    assert max(comparison_plane(big).shape) <= COMPARE_MAX_DIM
+    assert comparison_plane(big).shape == (1500, 2000)
+
+
+def test_sampled_ssim_is_exact_below_the_pixel_budget():
+    rng = np.random.default_rng(11)
+    a = rng.normal(128, 30, (300, 400)).astype(np.float32)
+    b = a + rng.normal(0, 6, a.shape).astype(np.float32)
+    assert a.size <= COMPARE_MAX_PIXELS
+    assert sampled_ssim(a, b) == pytest.approx(ssim(a, b), abs=1e-9)
+
+
+def test_sampled_ssim_tracks_exact_ssim_when_it_has_to_sample():
+    """The estimator must stay close to the value it is standing in for, or
+    the search threshold means nothing. Starved to a tenth of the real
+    budget so the sampling path is genuinely exercised."""
+    rng = np.random.default_rng(12)
+    base = rng.normal(128, 28, (700, 900)).astype(np.float32)
+    for sigma in (2.0, 7.0, 20.0):
+        degraded = base + rng.normal(0, sigma, base.shape).astype(np.float32)
+        exact = ssim(base, degraded)
+        estimate = sampled_ssim(base, degraded, max_pixels=60_000)
+        assert estimate == pytest.approx(exact, abs=0.01)
+
+
+def test_sampled_ssim_is_not_biased_by_tile_edges():
+    """Smooth content is where a padded tile edge used to drag the estimate
+    down - it read 0.07 low before the halo crop."""
+    yy, xx = np.mgrid[0:600, 0:800]
+    smooth = (yy * 0.2 + xx * 0.15).astype(np.float32)
+    degraded = smooth + np.random.default_rng(13).normal(0, 3, smooth.shape).astype(np.float32)
+    exact = ssim(smooth, degraded)
+    estimate = sampled_ssim(smooth, degraded, max_pixels=60_000)
+    assert estimate == pytest.approx(exact, abs=0.01)
+
+
+def test_ssim_is_the_mean_of_its_map():
+    rng = np.random.default_rng(14)
+    a = rng.normal(128, 30, (80, 110)).astype(np.float32)
+    b = a + rng.normal(0, 9, a.shape).astype(np.float32)
+    assert float(ssim_map(a, b).mean()) == pytest.approx(ssim(a, b), abs=1e-12)
+
+
+def test_downscaled_comparison_would_overstate_quality(photo):
+    """Why native measurement matters: the same encode scores much higher
+    against a shrunken reference than against the real one."""
+    detailed = photo.resize((1200, 900))
+    buf = BytesIO()
+    detailed.save(buf, 'WEBP', quality=30, method=2)
+    decoded = decode_bytes(buf.getvalue()).convert('RGB')
+
+    native = visual_score(comparison_plane(detailed), decoded)
+
+    shrunk_ref = detailed.copy()
+    shrunk_ref.thumbnail((720, 720), Image.Resampling.BILINEAR)
+    shrunk_dec = decoded.copy()
+    shrunk_dec.thumbnail((720, 720), Image.Resampling.BILINEAR)
+    downscaled = ssim(np.asarray(shrunk_ref.convert('L'), dtype=np.float32),
+                      np.asarray(shrunk_dec.convert('L'), dtype=np.float32))
+
+    assert downscaled > native
 
 
 def test_visual_score_resizes_a_mismatched_candidate(photo):

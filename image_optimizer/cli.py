@@ -16,8 +16,9 @@ from typing import List, Optional, Sequence
 from . import formats as fmt
 from . import report
 from .ai import AISettings, AIUnavailable, MODEL_CHOICES, apply_to_results, describe_batch
-from .batch import default_workers, discover, run_batch
+from .batch import default_workers, resolve_input, run_batch
 from .config import BUILTIN_PRESETS, AppConfig, load as load_config
+from . import projectconfig
 from .engine import MODE_FIXED, MODE_LOSSLESS, MODE_SMART, OptimizeSettings
 from .quality import QUALITY_TARGETS
 
@@ -30,7 +31,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='Presets: ' + ', '.join(f'"{n}"' for n in BUILTIN_PRESETS))
 
-    parser.add_argument('input', nargs='?', help='folder of source images')
+    parser.add_argument('input', nargs='?',
+                        help='folder of source images, or a single image file')
     parser.add_argument('output', nargs='?', help='destination folder')
 
     parser.add_argument('--preset', help='start from a named preset')
@@ -38,6 +40,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help='show presets and exit')
     parser.add_argument('--list-formats', action='store_true',
                         help='show writable output formats and exit')
+    parser.add_argument('--list-settings', action='store_true',
+                        help='show every key a config file accepts, and exit')
+    parser.add_argument('--version', action='store_true',
+                        help='print the version and exit')
+
+    cfg = parser.add_argument_group('configuration')
+    cfg.add_argument('--config', metavar='PATH',
+                     help='use this config file instead of searching for one')
+    cfg.add_argument('--no-config', action='store_true',
+                     help='ignore any project config file')
+    cfg.add_argument('--init-config', action='store_true',
+                     help='write a starter image-optimizer.toml here and exit')
 
     enc = parser.add_argument_group('encoding')
     enc.add_argument('-f', '--format', dest='output_format',
@@ -75,10 +89,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument('-j', '--workers', type=int, default=None)
     run.add_argument('--no-recursive', dest='recursive', action='store_false',
                      default=None, help='do not descend into subfolders')
+    run.add_argument('--exclude', action='append', metavar='GLOB', default=None,
+                     help='skip paths matching this glob, relative to the input '
+                          'folder (e.g. "icons/*", "*.gif"). Repeatable.')
     run.add_argument('--skip-existing', action='store_true', default=None,
                      help='leave up-to-date outputs alone (incremental builds)')
+    run.add_argument('--watch', nargs='?', type=float, const=2.0, default=None,
+                     metavar='SECONDS',
+                     help='keep running: re-optimise sources as they change '
+                          '(default: poll every 2s). Ctrl-C to stop.')
     run.add_argument('--dry-run', action='store_true',
-                     help='list what would be processed and exit')
+                     help='measure what the run would save and report it '
+                          'without writing anything')
+    run.add_argument('--list', dest='list_only', action='store_true',
+                     help='just list the files that would be processed, and exit')
     run.add_argument('-v', '--verbose', action='store_true')
     run.add_argument('--quiet', action='store_true')
 
@@ -124,6 +148,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.version:
+        from . import __version__
+        print(f'image-optimizer {__version__}')
+        return 0
+
+    if args.list_settings:
+        from .engine import OptimizeSettings
+        print('Encoder settings (config file keys, or --flags):')
+        for field in sorted(OptimizeSettings.__dataclass_fields__):
+            print(f'  {field}')
+        print('Run options:')
+        for field in projectconfig.RUN_KEYS:
+            print(f'  {field}')
+        return 0
+
+    if args.init_config:
+        try:
+            print(f'Wrote {projectconfig.scaffold(os.getcwd())}')
+        except projectconfig.ConfigError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        return 0
+
     if args.list_presets:
         for name, preset in BUILTIN_PRESETS.items():
             print(f'{name}\n    {preset["description"]}')
@@ -138,14 +185,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.input or not args.output:
-        parser.error('input and output folders are required')
-    if not os.path.isdir(args.input):
-        parser.error(f'input folder does not exist: {args.input}')
+        parser.error('an input (folder or image) and an output folder are required')
+    if not os.path.exists(args.input):
+        parser.error(f'input does not exist: {args.input}')
 
     config = load_config()
     if args.preset and not config.apply_preset(args.preset):
         parser.error(f'unknown preset: {args.preset}')
+
+    # Project file sits between the user's saved settings and the flags, so a
+    # committed config makes runs reproducible without freezing the flags out.
+    project_run: dict = {}
+    if not args.no_config:
+        found = args.config or projectconfig.find_config(args.input or os.getcwd())
+        if args.config and not os.path.isfile(args.config):
+            parser.error(f'config file not found: {args.config}')
+        if found:
+            try:
+                overrides, project_run = projectconfig.load(found)
+            except projectconfig.ConfigError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            for key, value in overrides.items():
+                setattr(config.settings, key, value)
+            if not args.quiet:
+                print(f'Using config {os.path.relpath(found)}')
     settings = _apply_overrides(config, args)
+    for key, attr in (('base_url', 'base_url'), ('sizes', 'sizes')):
+        if key in project_run and getattr(args, attr) in (None, '', '100vw'):
+            setattr(args, attr, project_run[key])
+    if 'workers' in project_run and args.workers is None:
+        args.workers = int(project_run['workers'])
+    if args.exclude:
+        settings.exclude = tuple(args.exclude)
 
     if settings.vectorize:
         from .vectorize import availability_hint as svg_hint
@@ -154,26 +226,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f'--svg: {hint}', file=sys.stderr)
             return 2
 
-    files = discover(args.input, settings.recursive)
+    # A single image resolves to its own folder as the root, so output paths
+    # and reports behave exactly as they do for a folder run.
+    input_root, files = resolve_input(args.input, settings.recursive,
+                                      exclude=settings.exclude)
     if not files:
-        print(f'No supported images found in {args.input}', file=sys.stderr)
+        where = ('that file' if os.path.isfile(args.input)
+                 else f'{args.input}')
+        note = ' (everything was excluded?)' if settings.exclude else ''
+        print(f'No supported images found in {where}{note}', file=sys.stderr)
         return 1
 
-    if args.dry_run:
+    if args.list_only:
         print(f'{len(files)} image(s) would be processed:')
         for path in files:
-            print('  ' + os.path.relpath(path, args.input))
+            print('  ' + os.path.relpath(path, input_root))
         return 0
+
+    settings.dry_run = args.dry_run
 
     workers = args.workers or default_workers()
     if not args.quiet:
-        print(f'Optimising {len(files)} image(s) with {workers} worker(s)...')
+        verb = 'Measuring' if settings.dry_run else 'Optimising'
+        print(f'{verb} {len(files)} image(s) with {workers} worker(s)...')
 
     def on_progress(progress):
         if args.quiet:
             return
         result = progress.result
-        name = os.path.relpath(result.source, args.input)
+        name = os.path.relpath(result.source, input_root)
         if not result.ok:
             print(f'  [{progress.done}/{progress.total}] {name}: '
                   f'FAILED - {result.error}', file=sys.stderr)
@@ -195,33 +276,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f'  [{progress.done}/{progress.total}] {name}', end='\r', flush=True)
 
     cancel = threading.Event()
+    if args.watch is not None:
+        return _watch(args, settings, input_root, workers, on_progress, cancel)
+
     try:
-        summary = run_batch(args.input, args.output, settings, files=files,
+        summary = run_batch(input_root, args.output, settings, files=files,
                             workers=workers, progress=on_progress, cancel=cancel)
     except KeyboardInterrupt:
         cancel.set()
         print('\nCancelled.', file=sys.stderr)
         return 130
 
-    if args.alt_text:
+    if args.alt_text and not settings.dry_run:
         _run_alt_text(summary, args)
+    elif args.alt_text:
+        print('Alt text skipped: a dry run does not send images to the API.',
+              file=sys.stderr)
 
     if not args.quiet:
         print('\r' + ' ' * 60, end='\r')
         skipped = len(summary.skipped)
         skipped_note = f' ({skipped} already up to date)' if skipped else ''
-        print(f'Optimised {len(summary.succeeded)} image(s){skipped_note} in '
+        verb = 'Measured' if settings.dry_run else 'Optimised'
+        print(f'{verb} {len(summary.succeeded)} image(s){skipped_note} in '
               f'{report.format_duration(summary.elapsed)}')
         print(f'  {report.format_bytes(summary.original_bytes)} -> '
               f'{report.format_bytes(summary.new_bytes)} '
               f'({summary.saved_ratio * 100:.1f}% smaller, '
               f'{report.format_bytes(summary.saved_bytes)} saved)')
         if settings.widths:
-            print(f'  {report.format_bytes(summary.variant_bytes)} written across '
+            verb = 'across' if settings.dry_run else 'written across'
+            print(f'  {report.format_bytes(summary.variant_bytes)} {verb} '
                   f'all responsive variants')
         if settings.vectorize:
             traced = sum(1 for r in summary.succeeded if r.vector)
-            print(f'  {traced} image(s) also written as SVG')
+            noun = 'traceable to SVG' if settings.dry_run else 'also written as SVG'
+            print(f'  {traced} image(s) {noun}')
+        if settings.dry_run:
+            print('  (dry run - nothing was written)')
         if summary.failed:
             print(f'  {len(summary.failed)} failed', file=sys.stderr)
 
@@ -229,11 +321,75 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                          (args.html, report.write_html_report)):
         if path:
             print(f'Wrote {writer(summary, path)}')
-    if args.markup is not None:
+    if args.markup is not None and settings.dry_run:
+        print('Markup skipped: a dry run writes no images for it to reference.',
+              file=sys.stderr)
+    elif args.markup is not None:
         path = args.markup or os.path.join(args.output, 'snippets.html')
         print(f'Wrote {report.write_markup(summary, path, args.base_url, args.sizes)}')
 
     return 1 if summary.failed else 0
+
+
+def _fingerprint(paths) -> dict:
+    """Cheap change detection: size and mtime, no extra dependency."""
+    state = {}
+    for path in paths:
+        try:
+            info = os.stat(path)
+            state[path] = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            continue
+    return state
+
+
+def _watch(args: argparse.Namespace, settings, input_root: str, workers: int,
+           on_progress, cancel: threading.Event) -> int:
+    """Re-optimise sources as they change, until interrupted.
+
+    Polling rather than an OS watcher keeps this dependency-free, and the
+    interval is the user's to choose. Only files whose size or mtime moved are
+    re-encoded, so an idle loop costs one stat() per file.
+    """
+    import time
+
+    interval = max(0.2, float(args.watch))
+    seen = {}
+    first = True
+    print(f'Watching {os.path.relpath(input_root)} every {interval:g}s. '
+          f'Ctrl-C to stop.')
+    try:
+        while True:
+            _, current_files = resolve_input(args.input, settings.recursive,
+                                             exclude=settings.exclude)
+            state = _fingerprint(current_files)
+            changed = [p for p, mark in state.items() if seen.get(p) != mark]
+            removed = [p for p in seen if p not in state]
+
+            if changed or first:
+                if not first:
+                    print(f'\n{len(changed)} change(s) detected')
+                summary = run_batch(input_root, args.output, settings,
+                                    files=changed, workers=workers,
+                                    progress=on_progress, cancel=cancel)
+                if not args.quiet:
+                    print(f'  {report.format_bytes(summary.original_bytes)} -> '
+                          f'{report.format_bytes(summary.new_bytes)} '
+                          f'({summary.saved_ratio * 100:.1f}% smaller) '
+                          f'in {report.format_duration(summary.elapsed)}')
+                for result in summary.failed:
+                    print(f'  {os.path.relpath(result.source, input_root)}: '
+                          f'{result.error}', file=sys.stderr)
+            elif removed and not args.quiet:
+                print(f'{len(removed)} source(s) removed')
+
+            seen = state
+            first = False
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        cancel.set()
+        print('\nStopped watching.')
+        return 0
 
 
 def _run_alt_text(summary, args: argparse.Namespace) -> None:

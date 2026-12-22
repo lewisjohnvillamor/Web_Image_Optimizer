@@ -231,26 +231,49 @@ def _speckle_for(size: Tuple[int, int]) -> int:
     return max(8, min(64, int(area / 40000)))
 
 
-def trace(img: Image.Image, stats: ImageStats) -> Tuple[str, int]:
-    """Trace a prepared RGBA image. Returns SVG text and the palette size."""
+# Tracing parameters, kept in one place because two vtracer APIs consume them.
+TRACE_OPTIONS = dict(
+    hierarchical='stacked',
+    mode='spline',
+    color_precision=6,
+    layer_difference=16,
+    corner_threshold=60,
+    length_threshold=4.0,
+    max_iterations=10,
+    splice_threshold=45,
+    path_precision=2,
+)
+
+
+def _trace_pixels(prepared: Image.Image) -> str:
+    """Run vtracer across either of its two incompatible APIs.
+
+    vtracer 1.0 renamed ``convert_pixels_to_svg`` to ``convert_pixels`` and
+    moved the keyword arguments onto a ``Config`` object. The dependency is
+    declared with a lower bound only, so a fresh install picks up 1.x and the
+    old call raises AttributeError - which the tracer reported as "tracer
+    failed" and turned into a silent "no SVG produced" for every user.
+    """
     import vtracer
 
+    options = dict(TRACE_OPTIONS, filter_speckle=_speckle_for(prepared.size))
+    width, height = prepared.size
+
+    if hasattr(vtracer, 'Config'):
+        # 1.x takes a flat RGBA8 buffer and separate dimensions, drops
+        # `colormode` (colour clustering is its default) and moves the rest
+        # onto Config. 0.6 took a list of RGBA tuples and a size pair.
+        config = vtracer.Config(**options)
+        return vtracer.convert_pixels(prepared.tobytes(), width, height, config)
+
+    return vtracer.convert_pixels_to_svg(
+        list(prepared.getdata()), prepared.size, colormode='color', **options)
+
+
+def trace(img: Image.Image, stats: ImageStats) -> Tuple[str, int]:
+    """Trace a prepared RGBA image. Returns SVG text and the palette size."""
     prepared, colors = prepare_for_trace(img, stats)
-    svg = vtracer.convert_pixels_to_svg(
-        list(prepared.getdata()), prepared.size,
-        colormode='color',
-        hierarchical='stacked',
-        mode='spline',
-        filter_speckle=_speckle_for(prepared.size),
-        color_precision=6,
-        layer_difference=16,
-        corner_threshold=60,
-        length_threshold=4.0,
-        max_iterations=10,
-        splice_threshold=45,
-        path_precision=2,
-    )
-    return svg, colors
+    return _trace_pixels(prepared), colors
 
 
 def render(svg: str, width: int, height: int) -> Image.Image:

@@ -278,3 +278,43 @@ def test_white_lettering_stays_white(tmp_path):
     assert rendered.getpixel((300, 295))[:3] == (255, 255, 255)
     assert rendered.getpixel((140, 140))[:3] == (255, 209, 64)
     assert V.color_error(img, rendered) < 0.01
+
+
+@needs_tracer
+def test_dry_run_traces_but_writes_no_svg(tmp_path, flat_graphic):
+    src = tmp_path / 'src'; src.mkdir()
+    flat_graphic.save(src / 'logo.png')
+    out = tmp_path / 'out'
+    result = optimize_file(str(src / 'logo.png'), str(src), str(out),
+                           OptimizeSettings(output_format='webp', vectorize=True,
+                                            dry_run=True))
+    assert result.vector is not None and result.vector.size > 0
+    assert result.vector_note.startswith('SVG:')
+    assert not out.exists()
+
+
+@needs_tracer
+def test_tracer_runs_against_whichever_vtracer_api_is_installed(flat_graphic):
+    """vtracer 1.0 renamed the entry point, changed its pixel argument from a
+    list of RGBA tuples to a flat buffer, and moved the keywords onto a
+    Config. Because the dependency carries a lower bound only, a fresh install
+    silently lost SVG output entirely - every trace came back
+    'tracer failed: AttributeError'. Call the shim directly so a third API
+    change fails loudly here instead of degrading to 'no SVG produced'.
+    """
+    prepared, _ = V.prepare_for_trace(flat_graphic, analyze(flat_graphic))
+    svg = V._trace_pixels(prepared)
+    assert isinstance(svg, str)
+    assert '<svg' in svg and '</svg>' in svg
+    assert 'path' in svg          # it actually traced something
+
+
+@needs_tracer
+def test_every_trace_option_is_accepted_by_the_installed_tracer():
+    """A silently dropped option would change output quality without failing."""
+    import vtracer
+    options = dict(V.TRACE_OPTIONS, filter_speckle=8)
+    if hasattr(vtracer, 'Config'):
+        config = vtracer.Config(**options)
+        for name, value in options.items():
+            assert getattr(config, name) == value, name
